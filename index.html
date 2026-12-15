@@ -3551,6 +3551,41 @@
     </div>
   </div>
 
+  <div class="modal-overlay" id="billOptionsModal">
+    <div class="modal-content" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3>🧾 Generate Bill</h3>
+        <button class="close-modal" onclick="closeBillOptionsModal()">&times;</button>
+      </div>
+      <input type="hidden" id="bill-opt-patient-id">
+      <p id="bill-opt-subtitle" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;"></p>
+
+      <div style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px;">
+        <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1.5px solid var(--border); border-radius: 12px; cursor: pointer; background: #0c1324;">
+          <input type="radio" name="bill-opt-mode" value="full" checked onchange="onBillModeChange()" style="width: 18px; height: 18px; accent-color: var(--primary); flex-shrink: 0;">
+          <span><strong style="color: var(--text-main);">Full Bill</strong><br><small style="color: var(--text-muted);">All dates — complete invoice (as before)</small></span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1.5px solid var(--border); border-radius: 12px; cursor: pointer; background: #0c1324;">
+          <input type="radio" name="bill-opt-mode" value="range" onchange="onBillModeChange()" style="width: 18px; height: 18px; accent-color: var(--primary); flex-shrink: 0;">
+          <span><strong style="color: var(--text-main);">Specific Date Range</strong><br><small style="color: var(--text-muted);">Bill only visits, extra charges &amp; payments between two dates</small></span>
+        </label>
+      </div>
+
+      <div id="bill-opt-range-fields" style="display: none; gap: 12px; margin-bottom: 16px;">
+        <div class="form-group" style="flex: 1; min-width: 0;">
+          <label>From Date</label>
+          <input type="date" id="bill-opt-from">
+        </div>
+        <div class="form-group" style="flex: 1; min-width: 0;">
+          <label>To Date</label>
+          <input type="date" id="bill-opt-to">
+        </div>
+      </div>
+
+      <button class="btn btn-primary" style="width: 100%;" onclick="confirmBillOptions()">Generate Bill</button>
+    </div>
+  </div>
+
   <div class="modal-overlay" id="insufficientAdvanceModal">
     <div class="modal-content">
       <div class="modal-header">
@@ -8136,7 +8171,7 @@
              <div style="display:flex; gap:4px; flex-wrap:wrap;">
                <a class="action-btn btn-whatsapp" style="background:#38bdf8; text-decoration:none;" href="tel:${cleanCallNum}" title="Call ${p.name}">📞 Call</a>
                <button class="action-btn btn-whatsapp" onclick="sendWhatsApp(${p.id})">WA</button>
-               <button class="action-btn btn-print" onclick="printReceipt(${p.id})">Bill</button>
+               <button class="action-btn btn-print" onclick="openBillOptionsModal(${p.id})">Bill</button>
                <button class="action-btn btn-del" onclick="deletePatient(${p.id})">Del</button>
                <button class="action-btn btn-finish" onclick="openFinishModal(${p.id})">✔ Finish</button>
              </div>
@@ -9649,13 +9684,40 @@
       return `${hour12}:${String(mm).padStart(2, '0')} ${period}`;
     };
 
-    function printReceipt(id) {
+    function printReceipt(id, fromDate, toDate) {
       const prof = typeof window.getActiveMemberProfile === 'function' ? window.getActiveMemberProfile() : null;
       if (!window.checkSubscriptionStatus(prof)) return;
       const p = patients.find(p => p.id === id);
       if (!p) return;
-      const totalBilled = getBilledTotal(p);
-      const totalPaid = getPaidTotal(p);
+      // Optional date-range bill: when fromDate + toDate (YYYY-MM-DD) are given,
+      // only visits / extra charges / payments dated inside that range are billed.
+      // With no dates this is the normal full bill, exactly as before.
+      const isRange = !!(fromDate && toDate);
+      const fmtBillDate = (d) => { const [y, m, dd] = String(d).split('-'); return `${dd}/${m}/${y}`; };
+      let rangeVisitCount = 0;
+      let rangeExtras = [];
+      let totalBilled, totalPaid;
+      if (isRange) {
+        const inRange = (d) => !!d && d >= fromDate && d <= toDate;
+        const perVisitRate = parseFloat(p.dailyCharge) || 0;
+        const allVisitDates = (p.visitHistory && p.visitHistory.length > 0)
+          ? p.visitHistory.map(v => v.date)
+          : (p.recordDate ? [p.recordDate] : []);
+        rangeVisitCount = allVisitDates.filter(inRange).length;
+        rangeExtras = (p.extraCharges || []).filter(ex => inRange(ex.date));
+        const rangePayments = (p.paymentHistory || []).filter(pm => inRange(pm.date));
+
+        if (rangeVisitCount === 0 && rangeExtras.length === 0 && rangePayments.length === 0) {
+          alert(`No visits, extra charges or payments found for ${p.name} between ${fmtBillDate(fromDate)} and ${fmtBillDate(toDate)}.`);
+          return false;
+        }
+
+        totalBilled = (rangeVisitCount * perVisitRate) + rangeExtras.reduce((acc, ex) => acc + (parseFloat(ex.amount) || 0), 0);
+        totalPaid = rangePayments.reduce((acc, pm) => acc + (parseFloat(pm.amount) || 0), 0);
+      } else {
+        totalBilled = getBilledTotal(p);
+        totalPaid = getPaidTotal(p);
+      }
       const dueAmount = Math.max(0, totalBilled - totalPaid);
       const isParlor = prof?.businessCategory === 'parlor';
 
@@ -9683,7 +9745,9 @@
       document.getElementById('rcpt-treatment').innerText = `${isParlor ? 'Services:' : 'Plan:'} ${p.treatment}`;
       document.getElementById('rcpt-date').innerText = `Invoice Date: ${new Date().toLocaleDateString('en-GB')}`;
 
-      const totalDaysCount = Number.isFinite(parseInt(p.daysVisited)) ? parseInt(p.daysVisited) : (p.visitHistory ? p.visitHistory.length : 1);
+      const totalDaysCount = isRange
+        ? rangeVisitCount
+        : (Number.isFinite(parseInt(p.daysVisited)) ? parseInt(p.daysVisited) : (p.visitHistory ? p.visitHistory.length : 1));
 
       let sessionDates = 'N/A';
       if (p.visitHistory && p.visitHistory.length > 0) {
@@ -9693,6 +9757,11 @@
       } else if (p.recordDate) {
         sessionDates = new Date(p.recordDate).toLocaleDateString('en-GB');
       }
+      if (isRange) {
+        sessionDates = fromDate === toDate ? fmtBillDate(fromDate) : `${fmtBillDate(fromDate)} to ${fmtBillDate(toDate)}`;
+      }
+      const bannerEl = document.getElementById('receipt-type-banner');
+      if (bannerEl) bannerEl.innerText = isRange ? 'OFFICIAL INVOICE (PERIOD BILL)' : 'OFFICIAL INVOICE';
 
       document.getElementById('rcpt-session-periods').innerHTML = `📅 <strong>Total Count:</strong> ${totalDaysCount} Day${totalDaysCount > 1 ? 's' : ''} (${totalDaysCount} Session${totalDaysCount > 1 ? 's' : ''}) | Period: ${sessionDates}`;
       
@@ -9701,7 +9770,12 @@
         elSummaryDays.innerText = `${totalDaysCount} Day${totalDaysCount > 1 ? 's' : ''} (${totalDaysCount} Session${totalDaysCount > 1 ? 's' : ''})`;
       }
 
-      let itemsHtml = `
+      // In a date-range bill with no visits in that range, skip the empty
+      // ₹0 service row so the invoice only lists what was actually billed.
+      const showServiceRow = !isRange || totalDaysCount > 0;
+      let itemsHtml = '';
+      if (showServiceRow) {
+        itemsHtml = `
         <tr>
           <td>1</td>
           <td><strong>${p.treatment || (isParlor ? 'Spa Treatment & Package' : 'Professional Care')}</strong><br><small style="color:#000000;">${p.diagnosis}</small></td>
@@ -9710,12 +9784,14 @@
           <td style="text-align: right; font-weight:700;">₹${(totalDaysCount * parseFloat(p.dailyCharge)).toFixed(2)}</td>
         </tr>
       `;
+      }
 
-      if (p.extraCharges && p.extraCharges.length > 0) {
-        p.extraCharges.forEach((ex, idx) => {
+      const extrasForBill = isRange ? rangeExtras : (p.extraCharges || []);
+      if (extrasForBill.length > 0) {
+        extrasForBill.forEach((ex, idx) => {
           itemsHtml += `
             <tr>
-              <td>${idx + 2}</td>
+              <td>${idx + (showServiceRow ? 2 : 1)}</td>
               <td><strong>${ex.title}</strong></td>
               <td style="text-align: center;">1 Session</td>
               <td style="text-align: right;">₹${parseFloat(ex.amount).toFixed(2)}</td>
@@ -9731,10 +9807,68 @@
       document.getElementById('rcpt-ledger-due').innerText = `₹${dueAmount.toLocaleString('en-IN')}`;
 
       document.getElementById('printable-receipt').classList.add('active');
+      return true;
     }
 
     function closeReceiptPreview() {
       document.getElementById('printable-receipt').classList.remove('active');
+    }
+
+    // ---- Bill options popup: Full Bill vs Specific Date Range ----
+    function openBillOptionsModal(id) {
+      const prof = typeof window.getActiveMemberProfile === 'function' ? window.getActiveMemberProfile() : null;
+      if (!window.checkSubscriptionStatus(prof)) return;
+      const p = patients.find(x => x.id === id);
+      if (!p) return;
+
+      document.getElementById('bill-opt-patient-id').value = p.id;
+      document.getElementById('bill-opt-subtitle').textContent = `Client: ${p.name} — choose what the bill should cover.`;
+
+      const fullRadio = document.querySelector('input[name="bill-opt-mode"][value="full"]');
+      if (fullRadio) fullRadio.checked = true;
+
+      // Pre-fill the range with this client's first dated entry → today
+      const allDates = [];
+      if (p.visitHistory && p.visitHistory.length > 0) p.visitHistory.forEach(v => v.date && allDates.push(v.date));
+      else if (p.recordDate) allDates.push(p.recordDate);
+      (p.extraCharges || []).forEach(ex => ex.date && allDates.push(ex.date));
+      (p.paymentHistory || []).forEach(pm => pm.date && allDates.push(pm.date));
+      allDates.sort();
+      const todayStr = window.getLocalDateStr();
+      const fromDefault = allDates.length ? allDates[0] : todayStr;
+      document.getElementById('bill-opt-from').value = fromDefault;
+      document.getElementById('bill-opt-to').value = fromDefault > todayStr ? fromDefault : todayStr;
+
+      onBillModeChange();
+      document.getElementById('billOptionsModal').classList.add('active');
+    }
+
+    function closeBillOptionsModal() {
+      document.getElementById('billOptionsModal').classList.remove('active');
+    }
+
+    function onBillModeChange() {
+      const mode = document.querySelector('input[name="bill-opt-mode"]:checked')?.value || 'full';
+      document.getElementById('bill-opt-range-fields').style.display = mode === 'range' ? 'flex' : 'none';
+    }
+
+    function confirmBillOptions() {
+      const id = parseInt(document.getElementById('bill-opt-patient-id').value);
+      const mode = document.querySelector('input[name="bill-opt-mode"]:checked')?.value || 'full';
+
+      if (mode === 'full') {
+        closeBillOptionsModal();
+        printReceipt(id);
+        return;
+      }
+
+      const fromDate = document.getElementById('bill-opt-from').value;
+      const toDate = document.getElementById('bill-opt-to').value;
+      if (!fromDate || !toDate) { alert('Please select both From and To dates.'); return; }
+      if (fromDate > toDate) { alert('"From Date" cannot be after "To Date".'); return; }
+
+      const ok = printReceipt(id, fromDate, toDate);
+      if (ok !== false) closeBillOptionsModal();
     }
 
     function editPatient(id) {
